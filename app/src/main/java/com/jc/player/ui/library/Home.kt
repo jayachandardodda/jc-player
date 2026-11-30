@@ -1,6 +1,7 @@
 package com.jc.player.ui.library
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -26,8 +27,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
@@ -40,6 +43,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -50,7 +54,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -105,6 +111,14 @@ fun FoldersScreen(
     var menu by remember { mutableStateOf(false) }
     var folderMenu by remember { mutableStateOf<VideoFolder?>(null) }
     var renaming by remember { mutableStateOf<VideoFolder?>(null) }
+    // Folder multi-select (long-press a folder, like MX Player). `selecting` keeps the mode on with nothing ticked.
+    var selectedFolders by remember { mutableStateOf(setOf<String>()) }
+    var selecting by remember { mutableStateOf(false) }
+    val selectionActive = selecting || selectedFolders.isNotEmpty()
+    fun clearSelection() { selectedFolders = emptySet(); selecting = false }
+    fun toggleFolder(path: String) { selectedFolders = if (path in selectedFolders) selectedFolders - path else selectedFolders + path }
+    var deletingFolders by remember { mutableStateOf<List<VideoFolder>>(emptyList()) }
+    BackHandler(selectionActive) { clearSelection() }
 
     val visible = remember(videos, settings) { videos.filter { isFolderVisible(it.folderPath, settings) } }
     val byUri = remember(visible) { visible.associateBy { it.uri.toString() } }
@@ -127,9 +141,43 @@ fun FoldersScreen(
 
     fun play(v: VideoItem) { val (q, i) = folderQueueFor(v, videos, settings); context.playQueue(q, i) }
 
+    // Deleting a folder deletes every video in it; the directory itself is removed too if nothing else is left there.
+    var pendingFolders by remember { mutableStateOf<List<VideoFolder>>(emptyList()) }
+    val deleter = rememberVideoDeleter { deleted ->
+        val gone = pendingFolders
+        pendingFolders = emptyList()
+        if (deleted) {
+            clearSelection()
+            scope.launch {
+                gone.forEach { f ->
+                    app.database.favorites().remove(f.path)
+                    runCatching { java.io.File(f.path).takeIf { it.isDirectory && it.list().isNullOrEmpty() }?.delete() }
+                }
+            }
+            Toast.makeText(context, if (gone.size == 1) "Folder deleted" else "${gone.size} folders deleted", Toast.LENGTH_SHORT).show()
+        }
+    }
+    fun deleteFolders(list: List<VideoFolder>) { pendingFolders = list; deleter(list.flatMap { it.videos }) }
+
     Scaffold(
         topBar = {
-            TopAppBar(
+            if (selectionActive) {
+                val chosen = folders.filter { it.path in selectedFolders }
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                    navigationIcon = { IconButton(onClick = { clearSelection() }) { Icon(Icons.Default.Close, "Cancel") } },
+                    title = { Text("${chosen.size} selected") },
+                    actions = {
+                        SelectAllCheckbox(chosen.size, folders.size) {
+                            selectedFolders = if (chosen.size == folders.size) emptySet() else folders.map { it.path }.toSet()
+                        }
+                        IconButton(enabled = chosen.isNotEmpty(), onClick = {
+                            context.playQueue(chosen.flatMap { sortVideos(it.videos, settings) }.toQueue(), 0); clearSelection()
+                        }) { Icon(Icons.Default.PlayArrow, "Play selected") }
+                        IconButton(enabled = chosen.isNotEmpty(), onClick = { deletingFolders = chosen }) { Icon(Icons.Default.Delete, "Delete") }
+                    },
+                )
+            } else TopAppBar(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
@@ -143,6 +191,7 @@ fun FoldersScreen(
                 },
                 actions = {
                     IconButton(onClick = onSearch) { Icon(Icons.Default.Search, "Search") }
+                    if (folders.isNotEmpty()) IconButton(onClick = { selecting = true }) { Icon(Icons.Default.Checklist, "Select") }
                     IconButton(onClick = { showSort = true }) { Icon(Icons.AutoMirrored.Filled.Sort, "Sort") }
                     IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -160,7 +209,7 @@ fun FoldersScreen(
         },
         floatingActionButton = {
             // Resume button: picks up the last played video where it was left (like MX Player).
-            if (lastPlayed != null) FloatingActionButton(
+            if (lastPlayed != null && !selectionActive) FloatingActionButton(
                 onClick = { play(lastPlayed) },
                 shape = CircleShape,
                 containerColor = MaterialTheme.colorScheme.primary,
@@ -203,17 +252,23 @@ fun FoldersScreen(
                 item(key = "foldersHeader") { SectionHeader("Folders · ${folders.size}") }
                 items(folders, key = { it.path }) { folder ->
                     val newCount = folder.videos.count { isNew(it, progress, settings) }
+                    val selected = folder.path in selectedFolders
                     Row(
                         Modifier
                             .animateItem()
                             .fillMaxWidth()
-                            .combinedClickable(onClick = { onOpenFolder(folder.path) }, onLongClick = { folderMenu = folder })
-                            .padding(horizontal = 16.dp, vertical = 9.dp),
+                            .background(if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else Color.Transparent)
+                            .combinedClickable(
+                                onClick = { if (selectionActive) toggleFolder(folder.path) else onOpenFolder(folder.path) },
+                                onLongClick = { toggleFolder(folder.path) },
+                            )
+                            .padding(start = 16.dp, end = 4.dp, top = 9.dp, bottom = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box {
                             com.jc.player.ui.common.FolderIcon(Modifier.size(width = 76.dp, height = 56.dp))
-                            if (newCount > 0) CountBadge(newCount, Modifier.align(Alignment.TopEnd).offset(x = 7.dp, y = (-7).dp))
+                            if (selectionActive) SelectMark(selected, Modifier.align(Alignment.TopStart).padding(4.dp))
+                            else if (newCount > 0) CountBadge(newCount, Modifier.align(Alignment.TopEnd).offset(x = 7.dp, y = (-7).dp))
                         }
                         Column(Modifier.padding(start = 14.dp).weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -225,6 +280,7 @@ fun FoldersScreen(
                             Text("${folder.count} video${if (folder.count == 1) "" else "s"} · ${formatSize(folder.totalSize)}",
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                        if (!selectionActive) IconButton(onClick = { folderMenu = folder }) { Icon(Icons.Default.MoreVert, "Folder options") }
                     }
                 }
                 // Leave room so the resume button never covers the last folder.
@@ -234,6 +290,22 @@ fun FoldersScreen(
     }
 
     if (showSort) SortDialog(settings) { showSort = false }
+    if (deletingFolders.isNotEmpty()) {
+        val list = deletingFolders
+        val vids = list.flatMap { it.videos }
+        AlertDialog(
+            onDismissRequest = { deletingFolders = emptyList() },
+            title = { Text(if (list.size == 1) "Delete folder?" else "Delete ${list.size} folders?") },
+            text = {
+                Text(
+                    (if (list.size == 1) "\"${list[0].name}\" and its " else "All ") +
+                        "${vids.size} video${if (vids.size == 1) "" else "s"} (${formatSize(vids.sumOf { it.sizeBytes })}) will be permanently deleted from your phone."
+                )
+            },
+            confirmButton = { TextButton(onClick = { deletingFolders = emptyList(); deleteFolders(list) }) { Text("Delete") } },
+            dismissButton = { TextButton(onClick = { deletingFolders = emptyList() }) { Text("Cancel") } },
+        )
+    }
     renaming?.let { f -> RenameFolderDialog(f.path, java.io.File(f.path).name) { renaming = null } }
     folderMenu?.let { folder ->
         val isFav = folder.path in favFolderKeys
@@ -262,6 +334,9 @@ fun FoldersScreen(
                     app.settings.update { it.copy(privateFolders = it.privateFolders + folder.path) }
                     Toast.makeText(context, "Moved to Private folder", Toast.LENGTH_SHORT).show()
                 }
+            }
+            SheetItem(Icons.Default.Delete, "Delete folder", tint = MaterialTheme.colorScheme.error) {
+                folderMenu = null; deletingFolders = listOf(folder)
             }
             Spacer(Modifier.height(24.dp))
         }

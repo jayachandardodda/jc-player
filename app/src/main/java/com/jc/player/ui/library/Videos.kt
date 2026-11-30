@@ -30,18 +30,21 @@ import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.automirrored.filled.ViewList
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.IndeterminateCheckBox
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
@@ -95,9 +98,12 @@ import java.util.Date
 /** Which videos are ticked in multi-select mode. Empty = not selecting. */
 class Selection {
     var ids by mutableStateOf(setOf<Long>())
-    val active get() = ids.isNotEmpty()
+    /** True when selecting was started from the "Select" button, so the mode stays on with nothing ticked yet. */
+    private var started by mutableStateOf(false)
+    val active get() = started || ids.isNotEmpty()
+    fun start() { started = true }
     fun toggle(id: Long) { ids = if (id in ids) ids - id else ids + id }
-    fun clear() { ids = emptySet() }
+    fun clear() { ids = emptySet(); started = false }
 }
 
 // ---------------- videos in a folder ----------------
@@ -129,6 +135,7 @@ fun VideosScreen(folderPath: String, onBack: () -> Unit) {
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
                 actions = {
                     IconButton(onClick = { context.playQueue(list.toQueue(), 0) }) { Icon(Icons.Default.PlayArrow, "Play all") }
+                    if (list.isNotEmpty()) IconButton(onClick = { selection.start() }) { Icon(Icons.Default.Checklist, "Select") }
                     IconButton(onClick = { showSort = true }) { Icon(Icons.AutoMirrored.Filled.Sort, "Sort") }
                     IconButton(onClick = { app.settings.update { it.copy(gridView = !it.gridView) } }) {
                         Icon(if (settings.gridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView, "Layout")
@@ -162,12 +169,13 @@ fun SelectionTopBar(selection: Selection, all: List<VideoItem>) {
         navigationIcon = { IconButton(onClick = { selection.clear() }) { Icon(Icons.Default.Close, "Cancel") } },
         title = { Text("${chosen.size} selected") },
         actions = {
-            IconButton(onClick = { selection.ids = if (chosen.size == all.size) emptySet() else all.map { it.id }.toSet() }) {
-                Icon(Icons.Default.SelectAll, "Select all")
+            SelectAllCheckbox(chosen.size, all.size) {
+                selection.ids = if (chosen.size == all.size) emptySet() else all.map { it.id }.toSet()
             }
-            IconButton(onClick = { context.shareVideos(chosen.map { it.uri }) }) { Icon(Icons.Default.Share, "Share") }
-            IconButton(onClick = { dialog = "delete" }) { Icon(Icons.Default.Delete, "Delete") }
-            IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
+            val any = chosen.isNotEmpty()
+            IconButton(enabled = any, onClick = { context.shareVideos(chosen.map { it.uri }) }) { Icon(Icons.Default.Share, "Share") }
+            IconButton(enabled = any, onClick = { dialog = "delete" }) { Icon(Icons.Default.Delete, "Delete") }
+            IconButton(enabled = any, onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
             DropdownMenu(menu, { menu = false }) {
                 DropdownMenuItem(text = { Text("Play selected") }, leadingIcon = { Icon(Icons.Default.PlayArrow, null) },
                     onClick = { menu = false; context.playQueue(chosen.toQueue(), 0); selection.clear() })
@@ -193,6 +201,22 @@ fun SelectionTopBar(selection: Selection, all: List<VideoItem>) {
         "delete" -> ConfirmDeleteDialog(chosen, onDismiss = { dialog = null }) { deleter(chosen) }
         "playlist" -> AddToPlaylistDialog(chosen.map { it.uri.toString() to it.title }) { dialog = null; selection.clear() }
         "move", "copy" -> MoveCopyDialog(chosen, move = dialog == "move") { dialog = null; selection.clear() }
+    }
+}
+
+/** MX-style "select all" box: empty, partly ticked or fully ticked. Tapping toggles all on / all off. */
+@Composable
+fun SelectAllCheckbox(selected: Int, total: Int, onClick: () -> Unit) {
+    IconButton(onClick = onClick) {
+        Icon(
+            when {
+                total > 0 && selected == total -> Icons.Default.CheckBox
+                selected > 0 -> Icons.Default.IndeterminateCheckBox
+                else -> Icons.Default.CheckBoxOutlineBlank
+            },
+            if (total > 0 && selected == total) "Deselect all" else "Select all",
+            tint = if (selected > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 
@@ -342,7 +366,7 @@ fun VideoList(
 }
 
 @Composable
-private fun SelectMark(selected: Boolean, modifier: Modifier) {
+fun SelectMark(selected: Boolean, modifier: Modifier) {
     Icon(
         if (selected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked, null,
         tint = if (selected) MaterialTheme.colorScheme.primary else Color.White,
